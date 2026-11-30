@@ -24,7 +24,10 @@ uvicorn app.main:app --reload
 1. `POST /sponsors` 登记赞助方：名称、额度（分）、可配项目列表。
 2. `POST /donations` 登记捐款：捐赠人、项目、金额（分）。
 3. `POST /trials` 全场试算，返回逐笔捐款的各家出资与赞助方余额。
+   每次提交都得到新试算号；同一 `state_version` 下的多次试算共用一份快照
+   （捐款与出资明细只落一份库），旧试算号查找与开单结果一致。
 4. `POST /vouchers` 凭试算给**单笔**捐款开汇款单，锁定该单上各家金额。
+   开单按 `(snapshot_id, donation_id)` 直取该笔明细，不扫描其他捐款。
 5. `POST /donations/{id}/refund` 登记退捐（原单保留可查）。
 6. `POST /vouchers/{id}/releases` 登记某家已全数收回该单款项，释放该家额度。
 
@@ -35,7 +38,7 @@ uvicorn app.main:app --reload
   实现为二分网络最小费用最大流（见 `app/allocator.py`）。
 - **开单**：只从试算快照复制金额，不重算全场。试算带 `state_version`；
   待配捐款集合或赞助方可用额度一旦变动（新增捐款/赞助方、退捐、开单、释放额度），
-  旧试算即失效，开新单返回 `409`。
+  旧试算即失效，开新单返回 `409`。已完成开单的旧试算号仍可查询当时的全场结果。
 - **同笔重报**：同一捐款已有单据时直接返回原单（HTTP `200`，
   响应头 `X-Idempotent-Replay: true`），不重复占额度。
 - **退捐**：已开单捐款退捐后单据仍可查询，`donation_refunded=true`；
@@ -56,6 +59,15 @@ pytest -q
 - `tests/test_voucher.py` 开单锁定、试算失效、幂等重报。
 - `tests/test_lifecycle.py` 退捐、额度释放、重启续办。
 - `tests/test_scenario.py` 配额交叉与各方先后退回的端到端场景。
+- `tests/test_snapshot_dedup.py` 同版本试算共用快照、单笔开单读量、写入失败回滚。
+- `tests/test_legacy_volume.py` 旧版 `trials.payload` 卷迁移后照查、照开单。
+
+## 数据与升级
+
+- 试算快照按 `state_version + 内容摘要` 去重：同版本多次试算只存一份明细；
+  写入在同一事务内完成，失败则整次回滚，不留残缺试算。
+- 旧版卷（`trials` 表带 `payload` 列）在启动时自动迁移，原试算号与已开单据
+  保持不变；迁移在单个事务内完成，失败则回滚、旧表原样保留。
 
 ## 说明
 

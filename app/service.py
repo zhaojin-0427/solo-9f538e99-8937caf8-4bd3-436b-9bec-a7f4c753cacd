@@ -2,7 +2,8 @@
 
 核心不变量：
 1. 赞助方可用额度 = 登记额度 - 未释放的出单单据占用的额度。
-2. 试算只纳入「未开单且未退捐」的捐款，快照全场结果并带 state_version。
+2. 试算只纳入「未开单且未退捐」的捐款，快照全场结果并带 state_version；
+   快照按内容去重，同一 state_version 的多个试算号共享一份逐笔明细。
 3. 开单只认与当前 state_version 一致的试算，且只针对该试算中列出的一笔捐款；
    单据上的各家金额从试算快照复制、锁定，开单不重算全场。
 4. 待配捐款或可用额度变动都会 bump state_version，旧试算随即失效。
@@ -14,14 +15,13 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 import uuid
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 from .allocator import AllocationResult, DonationInput, SponsorInput, allocate
-from .db import Database, bump_state_version, get_state_version
+from .db import Database, bump_state_version, get_state_version, snapshot_id_for
 
 
 class ApiError(Exception):
@@ -274,10 +274,24 @@ class MatchingService:
                 "sponsors": sponsors_payload,
             }
             now = _now()
+            # 同一 state_version 的试算内容必然一致，快照按内容摘要去重：
+            # 多个新试算号共用一份捐款与出资明细，不再各存整份 JSON。
+            snapshot_id = snapshot_id_for(version, payload)
+            exists = conn.execute(
+                "SELECT 1 FROM trial_snapshots WHERE id = ?", (snapshot_id,)
+            ).fetchone()
+            if exists is None:
+                conn.execute(
+                    "INSERT INTO trial_snapshots"
+                    "(id, state_version, total_cents, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (snapshot_id, version, result.total_cents, now),
+                )
+                self._write_snapshot_children(conn, snapshot_id, payload)
             conn.execute(
-                "INSERT INTO trials(id, state_version, created_at, total_cents, payload) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (trial_id, version, now, result.total_cents, json.dumps(payload)),
+                "INSERT INTO trials(id, state_version, snapshot_id, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (trial_id, version, snapshot_id, now),
             )
             return {
                 "id": trial_id,
@@ -288,22 +302,121 @@ class MatchingService:
                 "sponsors": sponsors_payload,
             }
 
+    @staticmethod
+    def _write_snapshot_children(
+        conn: sqlite3.Connection, snapshot_id: str, payload: dict
+    ) -> None:
+        for position, donation in enumerate(payload["donations"]):
+            conn.execute(
+                "INSERT INTO trial_snapshot_donations"
+                "(snapshot_id, donation_id, position, donor_name, project, "
+                " amount_cents, matched_cents) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    snapshot_id,
+                    donation["donation_id"],
+                    position,
+                    donation["donor_name"],
+                    donation["project"],
+                    donation["amount_cents"],
+                    donation["matched_cents"],
+                ),
+            )
+            for line in donation["lines"]:
+                conn.execute(
+                    "INSERT INTO trial_snapshot_lines"
+                    "(snapshot_id, donation_id, sponsor_id, sponsor_name, "
+                    " amount_cents) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        snapshot_id,
+                        donation["donation_id"],
+                        line["sponsor_id"],
+                        line["sponsor_name"],
+                        line["amount_cents"],
+                    ),
+                )
+        for sponsor in payload["sponsors"]:
+            conn.execute(
+                "INSERT INTO trial_snapshot_sponsors"
+                "(snapshot_id, sponsor_id, sponsor_name, available_cents, "
+                " used_cents, remaining_cents) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    snapshot_id,
+                    sponsor["sponsor_id"],
+                    sponsor["sponsor_name"],
+                    sponsor["available_cents"],
+                    sponsor["used_cents"],
+                    sponsor["remaining_cents"],
+                ),
+            )
+
     def get_trial(self, trial_id: str) -> dict:
         with self.db.tx() as conn:
             trial = conn.execute(
-                "SELECT * FROM trials WHERE id = ?", (trial_id,)
+                "SELECT t.id, t.state_version, t.created_at, t.snapshot_id, "
+                "s.total_cents FROM trials t "
+                "JOIN trial_snapshots s ON s.id = t.snapshot_id "
+                "WHERE t.id = ?",
+                (trial_id,),
             ).fetchone()
             if trial is None:
                 raise ApiError(404, "试算不存在")
-            payload = json.loads(trial["payload"])
-            return {
-                "id": trial["id"],
-                "state_version": trial["state_version"],
-                "created_at": trial["created_at"],
-                "total_cents": trial["total_cents"],
-                "donations": payload["donations"],
-                "sponsors": payload["sponsors"],
+            return self._trial_out(conn, trial)
+
+    def _trial_out(self, conn: sqlite3.Connection, trial: sqlite3.Row) -> dict:
+        donations = []
+        for row in conn.execute(
+            "SELECT donation_id, donor_name, project, amount_cents, matched_cents "
+            "FROM trial_snapshot_donations WHERE snapshot_id = ? "
+            "ORDER BY position",
+            (trial["snapshot_id"],),
+        ).fetchall():
+            lines = [
+                {
+                    "sponsor_id": line["sponsor_id"],
+                    "sponsor_name": line["sponsor_name"],
+                    "amount_cents": line["amount_cents"],
+                }
+                for line in conn.execute(
+                    "SELECT sponsor_id, sponsor_name, amount_cents "
+                    "FROM trial_snapshot_lines "
+                    "WHERE snapshot_id = ? AND donation_id = ? "
+                    "ORDER BY sponsor_id",
+                    (trial["snapshot_id"], row["donation_id"]),
+                ).fetchall()
+            ]
+            donations.append(
+                {
+                    "donation_id": row["donation_id"],
+                    "donor_name": row["donor_name"],
+                    "project": row["project"],
+                    "amount_cents": row["amount_cents"],
+                    "matched_cents": row["matched_cents"],
+                    "lines": lines,
+                }
+            )
+        sponsors = [
+            {
+                "sponsor_id": row["sponsor_id"],
+                "sponsor_name": row["sponsor_name"],
+                "available_cents": row["available_cents"],
+                "used_cents": row["used_cents"],
+                "remaining_cents": row["remaining_cents"],
             }
+            for row in conn.execute(
+                "SELECT sponsor_id, sponsor_name, available_cents, used_cents, "
+                "remaining_cents FROM trial_snapshot_sponsors "
+                "WHERE snapshot_id = ? ORDER BY sponsor_id",
+                (trial["snapshot_id"],),
+            ).fetchall()
+        ]
+        return {
+            "id": trial["id"],
+            "state_version": trial["state_version"],
+            "created_at": trial["created_at"],
+            "total_cents": trial["total_cents"],
+            "donations": donations,
+            "sponsors": sponsors,
+        }
 
     # ---------- 开单 ----------
 
@@ -357,7 +470,8 @@ class MatchingService:
                 return self._voucher_out(conn, existing["id"]), False
 
             trial = conn.execute(
-                "SELECT * FROM trials WHERE id = ?", (trial_id,)
+                "SELECT id, state_version, snapshot_id FROM trials WHERE id = ?",
+                (trial_id,),
             ).fetchone()
             if trial is None:
                 raise ApiError(404, "试算不存在")
@@ -376,23 +490,28 @@ class MatchingService:
             if donation["refunded_at"] is not None:
                 raise ApiError(409, "该捐款已退捐，不能开单")
 
-            payload = json.loads(trial["payload"])
-            entry = next(
-                (
-                    d
-                    for d in payload["donations"]
-                    if d["donation_id"] == donation_id
-                ),
-                None,
-            )
+            # 凭 (snapshot_id, donation_id) 主键直取该笔明细，不扫描或解码
+            # 同快照中的其他捐款。
+            entry = conn.execute(
+                "SELECT matched_cents FROM trial_snapshot_donations "
+                "WHERE snapshot_id = ? AND donation_id = ?",
+                (trial["snapshot_id"], donation_id),
+            ).fetchone()
             if entry is None:
                 raise ApiError(409, "该捐款不在本次试算范围内，请重新试算")
-            if not entry["lines"]:
+            lines = conn.execute(
+                "SELECT sponsor_id, sponsor_name, amount_cents "
+                "FROM trial_snapshot_lines "
+                "WHERE snapshot_id = ? AND donation_id = ? "
+                "ORDER BY sponsor_id",
+                (trial["snapshot_id"], donation_id),
+            ).fetchall()
+            if not lines:
                 raise ApiError(409, "该捐款在本次试算中没有可配捐额度")
 
             # 锁定快照金额，逐个核对赞助方额度未被动用。
             committed = self._committed_by_sponsor(conn)
-            for line in entry["lines"]:
+            for line in lines:
                 sponsor = conn.execute(
                     "SELECT quota_cents FROM sponsors WHERE id = ?",
                     (line["sponsor_id"],),
@@ -408,7 +527,7 @@ class MatchingService:
                         f"赞助方 {line['sponsor_name']} 可用额度不足，请重新试算",
                     )
 
-            total = sum(l["amount_cents"] for l in entry["lines"])
+            total = sum(l["amount_cents"] for l in lines)
             now = _now()
             cur = conn.execute(
                 "INSERT INTO vouchers(donation_id, trial_id, state_version_at_issue, "
@@ -426,7 +545,7 @@ class MatchingService:
                 ),
             )
             voucher_id = int(cur.lastrowid)
-            for line in entry["lines"]:
+            for line in lines:
                 conn.execute(
                     "INSERT INTO voucher_lines(voucher_id, sponsor_id, sponsor_name, "
                     "amount_cents) VALUES (?, ?, ?, ?)",
