@@ -1,0 +1,14 @@
+services:
+  api:
+    build: .
+    image: matching-gift-api:latest
+    ports:
+      - "8000:8000"
+    environment:
+      MATCHING_DB_PATH: /data/matching.db
+    volumes:
+      - matching_data:/data
+    restart: unless-stopped
+
+volumes:
+  matching_data:
